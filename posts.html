@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Posts</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <div class="splash" id="splashScreen">
+    <div class="console-container">
+      <span id="typedLine" class="typed-line"></span><span class="cursor"></span>
+    </div>
+  </div>
+
+  <div class="content" id="mainContent">
+    <nav class="nav">
+      [ <a href="index.html">home</a> ] [ <a href="projects.html">projects</a> ] [ <a href="posts.html" class="active">posts</a> ]
+    </nav>
+
+    <h1>Posts</h1>
+    <p>Notes, write-ups and random thoughts.</p>
+
+    <!-- Чтобы добавить новый пост: скопируй блок <section> ... </section> ниже и заполни его -->
+    <section>
+      <h2>A tunnel within a tunnel. How HTTP CONNECT and TLS hide network traffic</h2>
+      <p class="meta">2026-12-20 · tags: networking, tls, proxy</p>
+      <p>A browser opens a page through an HTTPS proxy. The proxy knows the site's address and decrypts the incoming traffic. So why can't it see which page the browser requested?</p>
+      <p><a href="http-connect-mtls.html">read more</a></p>
+    </section>
+  </div>
+
+  <script>
+    window.TYPING_LINES = [
+      "vasya@Atari:~$ cat posts.txt",
+      "Reading file posts.txt...",
+      "Done."
+    ];
+  </script>
+  <script src="script.js"></script>
+</body>
+</html>

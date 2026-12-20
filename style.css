@@ -1,0 +1,141 @@
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: "Courier New", monospace;
+  background-color: #0b0b0b;
+  color: #ccc;
+  line-height: 1.6;
+  overflow: hidden;
+}
+
+.splash {
+  position: fixed;
+  inset: 0;
+  background-color: #000;   /* Чёрный */
+  color: #0f0;             /* Зелёный текст */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 9999;
+}
+
+.console-container {
+  max-width: 600px;
+  width: 100%;
+  padding: 20px;
+  font-size: 1.1rem;
+  white-space: pre-wrap;  /* Учитывать \n для переноса строк */
+}
+
+.typed-line {
+  display: inline-block;
+}
+.cursor {
+  display: inline-block;
+  width: 8px;
+  background-color: #0f0;
+  margin-left: 3px;
+  animation: blink 0.8s steps(1) infinite;
+  vertical-align: bottom;
+}
+@keyframes blink {
+  50% {
+    background-color: transparent;
+  }
+}
+
+.content {
+  max-width: 900px;
+  margin: 60px auto;
+  padding: 20px;
+  opacity: 0;
+  transition: opacity 0.5s ease;
+}
+.content.visible {
+  opacity: 1;
+}
+
+h1, h2 {
+  color: #0f0;
+  margin-bottom: 1rem;
+  text-align: center;
+}
+
+p {
+  margin-bottom: 1rem;
+}
+
+.img-center {
+  text-align: center;
+  margin: 20px 0;
+}
+
+a {
+  color: #0f0;
+  text-decoration: none;
+  border-bottom: 1px dashed #0f0;
+}
+a:hover {
+  text-decoration: underline;
+  border-bottom-color: #0f0;
+}
+
+section {
+  margin-bottom: 40px;
+}
+
+/* Навигация между страницами */
+.nav {
+  text-align: center;
+  margin-bottom: 30px;
+}
+.nav a {
+  margin: 0 6px;
+}
+.nav a.active {
+  color: #ccc;
+  border-bottom: none;
+  cursor: default;
+}
+.nav a.active:hover {
+  text-decoration: none;
+}
+
+/* Мета-информация для записей (дата / статус / теги) */
+.meta {
+  color: #888;
+  font-size: 0.9rem;
+  text-align: center;
+}
+
+/* Страница поста */
+.post-content h1 {
+  margin-bottom: 0.25rem;
+}
+.post-content h2 {
+  text-align: left;
+  margin-top: 1.5rem;
+}
+.post-content .meta {
+  margin-bottom: 2rem;
+}
+
+/* Инлайн-код внутри текста */
+code {
+  color: #0f0;
+}
+
+/* Mermaid-диаграммы */
+.mermaid {
+  margin: 20px 0;
+  text-align: center;
+  overflow-x: auto;
+}
+.mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
