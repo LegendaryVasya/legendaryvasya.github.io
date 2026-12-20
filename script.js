@@ -44,13 +44,10 @@
     }
   }
 
-  // Сплэш показывается только при первом заходе на сайт в рамках сессии (вкладки).
-  // При переходах между страницами контент отображается сразу.
   let splashAlreadyShown = false;
   try {
     splashAlreadyShown = sessionStorage.getItem(SPLASH_FLAG) === '1';
   } catch (e) {
-    // storage недоступен — ведём себя как раньше (показываем сплэш)
   }
 
   if (splashAlreadyShown) {
