@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>How WebSockets Work on iOS</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <div class="splash" id="splashScreen">
+    <div class="console-container">
+      <span id="typedLine" class="typed-line"></span><span class="cursor"></span>
+    </div>
+  </div>
+
+  <div class="content" id="mainContent">
+    <nav class="nav">
+      [ <a href="index.html">home</a> ] [ <a href="projects.html">projects</a> ] [ <a href="posts.html" class="active">posts</a> ]
+    </nav>
+
+    <article class="post-content">
+      <h1>How WebSockets Work on iOS</h1>
+      <p class="meta">2026-12-21 | tags: ios, websocket, networking</p>
+
+      <p>The HTTP proxy configured for the device's active Wi-Fi network logged the app's HTTPS requests, yet its WebSocket messages were missing. This gap in the proxy log was one reason for the investigation.</p>
+
+      <p>The proxy log gave no indication of whether the WebSocket connection had opened or carried any data. Verifying the exchange required checking what the iOS client sent and received on the device itself.</p>
+
+      <p>On iOS, the networking API determines how the app receives WebSocket data. <code>CFReadStream</code> returns a chunk of bytes, while <code>URLSessionWebSocketTask.receive()</code> returns a complete message. <code>Network.framework</code> delivers the data along with a message context and a flag indicating whether the content is complete.</p>
+
+      <p>Two stream reads, three incoming frames, and a single update to the app's data model can all describe the same exchange. To compare the logs, it helps to know where each one records data in the networking stack.</p>
+
+      <h2>Theory</h2>
+
+      <h3>iOS networking APIs and message boundaries</h3>
+
+      <p>In <a href="https://developer.apple.com/videos/play/wwdc2019/712/">iOS 13</a>, Apple added WebSocket support to <code>URLSession</code> and <code>Network.framework</code>. Built on top of <code>Network.framework</code>, <code>URLSessionWebSocketTask</code> handles message reassembly for the app. Some iOS clients also use libraries that implement WebSocket over Core Foundation streams.</p>
+
+      <table>
+        <tr><th>API</th><th>What the app receives</th><th>How message boundaries are determined</th></tr>
+        <tr><td><code>URLSessionWebSocketTask</code></td><td>A <code>.string</code> or <code>.data</code> value</td><td>Foundation returns the result once it has reassembled all the fragments</td></tr>
+        <tr><td><code>NWConnection</code> with <code>NWProtocolWebSocket</code></td><td>Data, a context, a completion flag, and an optional error</td><td>The networking stack tracks message boundaries. The app chooses how to read the data</td></tr>
+        <tr><td><code>CFReadStream</code></td><td>The bytes available at the time of the read</td><td>The library built on top of the stream parses frames and assembles messages</td></tr>
+      </table>
+
+      <p>A <code>CFReadStream</code> can signal <code>hasBytesAvailable</code> when the buffer holds only part of a frame header. At the same point in the exchange, <code>URLSessionWebSocketTask</code> would still be waiting for data. The call to <code>receive()</code> completes once the networking stack has assembled the entire message.</p>
+
+      <h3>Opening a connection with URLSession</h3>
+
+      <p>Calling <code>resume()</code> starts a <code>URLSessionWebSocketTask</code>. The <a href="https://developer.apple.com/documentation/foundation/urlsessiontask/state-swift.enum"><code>.running</code></a> state means that the session is actively handling the task. The client may still be establishing the connection.</p>
+
+      <p>To open a new <code>wss://</code> connection over HTTP/1.1, the client establishes a TCP connection, negotiates TLS, and sends an HTTP upgrade request. On receiving <code>101 Switching Protocols</code>, the client <a href="https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1">validates the response</a>, including the <code>Sec-WebSocket-Accept</code> header.</p>
+
+      <pre class="mermaid">
+sequenceDiagram
+    participant A as App
+    participant U as URLSession
+    participant S as Server
+    A->>U: resume()
+    A->>U: receive()
+    U->>S: Establish TCP and negotiate TLS
+    S-->>U: Secure connection established
+    U->>S: HTTP/1.1 Upgrade
+    S-->>U: 101 Switching Protocols
+    U->>U: Validate the response
+    U-->>A: didOpenWithProtocol
+    S->>U: WebSocket message
+    U-->>A: Result of receive()
+      </pre>
+
+      <p class="caption">Figure 1. The app can request a read before the handshake completes. In this example, the first message arrives after the connection opens.</p>
+
+      <p><a href="https://developer.apple.com/documentation/foundation/urlsessionwebsockettask"><code>URLSessionWebSocketTask</code> queues reads and writes</a> requested before the handshake completes. The log can therefore show a call to <code>receive()</code> before the delegate learns that the connection is open.</p>
+
+      <table>
+        <tr><th>Foundation event</th><th>What it confirms</th><th>What remains unknown</th></tr>
+        <tr><td><code>resume()</code></td><td>The task has started</td><td>Whether the handshake succeeded</td></tr>
+        <tr><td><a href="https://developer.apple.com/documentation/foundation/urlsessionwebsocketdelegate/urlsession%28_%3Awebsockettask%3Adidopenwithprotocol%3A%29"><code>didOpenWithProtocol</code></a></td><td>The client has opened the WebSocket connection</td><td>Whether the server has sent an application message</td></tr>
+        <tr><td><code>receive()</code> returns a <code>Message</code></td><td>The app has received a complete message</td><td>Whether the app decoded the message and applied the data</td></tr>
+      </table>
+
+      <p>The <code>protocol</code> parameter of <code>didOpenWithProtocol</code> contains the negotiated subprotocol. If the peers did not select a subprotocol, the delegate receives <code>nil</code> even when the connection opens successfully.</p>
+
+      <p>Status code <code>101</code> belongs to the HTTP/1.1 <code>Upgrade</code> mechanism. For HTTP/2, <a href="https://www.rfc-editor.org/rfc/rfc8441.html#section-5">RFC 8441</a> defines an extended <code>CONNECT</code> method that does not use this status code. In Foundation logs, <code>didOpenWithProtocol</code> is therefore a convenient way to identify when the WebSocket connection opened.</p>
+
+      <h3>The receive loop in URLSessionWebSocketTask</h3>
+
+      <p>Each successful call to <a href="https://developer.apple.com/documentation/foundation/urlsessionwebsockettask/receive%28%29"><code>URLSessionWebSocketTask.receive()</code></a> returns exactly one message. The app must call the method again to receive the next one. If the handler exits after the first event, the connection can stay open even though the client has stopped requesting data.</p>
+
+      <p>The <code>describeNext</code> function takes a task that is already running. It reports the type and size of one message. For text, it counts Swift characters and UTF-8 bytes separately.</p>
+
+      <pre><code>import Foundation
+
+func describeNext(
+    _ task: URLSessionWebSocketTask
+) async throws -> String {
+    let message = try await task.receive()
+    switch message {
+    case .string(let text):
+        return "Text: \(text.count) characters, \(text.utf8.count) bytes"
+    case .data(let data):
+        return "Binary message: \(data.count) bytes"
+    @unknown default:
+        return "Unknown message type"
+    }
+}</code></pre>
+
+      <p>For a binary message, Foundation returns <a href="https://developer.apple.com/documentation/foundation/urlsessionwebsockettask/message"><code>.data</code></a> even if the payload contains JSON encoded in UTF-8. The sender determines the message type. <code>String(data:encoding:)</code> can check whether the bytes decode with a given encoding. It cannot identify the original WebSocket message type.</p>
+
+      <p><strong>The scope of <code>do/catch</code> determines whether the receive loop continues after an error.</strong> If one <code>do</code> block wraps the entire loop, an error thrown by <code>JSONDecoder</code> transfers control outside the loop. From the app's perspective, data may appear to stop flowing immediately after a message arrives.</p>
+
+      <p>In this example, the server sends independent snapshots of its state. The <code>readSnapshots</code> function propagates read errors to the caller and handles decoding errors inside the loop.</p>
+
+      <pre><code>import Foundation
+
+struct Snapshot: Decodable {
+    let rev: Int
+    let value: Int
+}
+
+func readSnapshots(
+    from socket: URLSessionWebSocketTask,
+    apply: (Snapshot) -> Void,
+    report: (Error) -> Void
+) async throws {
+    let decoder = JSONDecoder()
+
+    while !Task.isCancelled {
+        let message = try await socket.receive()
+        try Task.checkCancellation()
+        let bytes: Data
+        switch message {
+        case .string(let text): bytes = Data(text.utf8)
+        case .data(let data):   bytes = data
+        @unknown default:       continue
+        }
+
+        do {
+            let snapshot = try decoder.decode(Snapshot.self, from: bytes)
+            apply(snapshot)
+        } catch {
+            report(error)
+        }
+    }
+}</code></pre>
+
+      <p>Both <code>describeNext</code> and <code>readSnapshots</code> consume messages from the same source. If the app calls them in sequence on the same task, <code>describeNext</code> handles the first message. The loop in <code>readSnapshots</code> then starts with the second message. This matters when adding diagnostic code to a running client.</p>
+
+      <p>The example protocol accepts JSON in both text and binary messages. After an error, the next full snapshot lets the client recover the current state. If the server sends only changes, missing a single message can leave the client with an incorrect result. Such a protocol requires version checks.</p>
+
+      <h4>Message size and processing order</h4>
+
+      <p><a href="https://developer.apple.com/documentation/foundation/urlsessionwebsockettask/maximummessagesize"><code>maximumMessageSize</code></a> limits the amount of data Foundation buffers for one message. All <code>Continuation</code> fragments count toward the limit. Even if each frame fits individually, their combined size may exceed the limit. In that case, <code>receive()</code> returns an error.</p>
+
+      <p>If the app passes <code>nil</code> for <a href="https://developer.apple.com/documentation/foundation/urlsession/init%28configuration%3Adelegate%3Adelegatequeue%3A%29"><code>delegateQueue</code></a> when creating a <code>URLSession</code>, the system creates a serial queue for delegate methods and completion handlers. If each handler starts a separate asynchronous task, the order of task completion can differ from the order of message arrival. For example, a slow decode of version 41 might finish after the app has applied version 42. When each message contains a full snapshot, checking the version before updating the model prevents the app from reverting to an older state.</p>
+
+      <h3>Message context in Network.framework</h3>
+
+      <p>When the protocol stack for <code>NWConnection</code> includes <code>NWProtocolWebSocket</code>, <a href="https://developer.apple.com/documentation/network/nwconnection/receivemessage%28completion%3A%29"><code>receiveMessage(completion:)</code></a> requests one complete message. The completion handler runs once. The app must issue another read to keep receiving messages.</p>
+
+      <p>The handler receives <code>Data?</code>, <code>NWConnection.ContentContext?</code>, the <code>isComplete</code> flag, and <code>NWError?</code>. A <code>nil</code> data argument alone does not explain why the read ended. The completion flag and the error also matter.</p>
+
+      <p><a href="https://developer.apple.com/documentation/network/nwconnection/receive%28minimumincompletelength%3Amaximumlength%3Acompletion%3A%29"><code>receive(minimumIncompleteLength:maximumLength:completion:)</code></a> lets the app read data in chunks. The <code>maximumLength</code> parameter limits the size of a single read, while <a href="https://developer.apple.com/documentation/network/nwprotocolwebsocket/options/maximummessagesize"><code>NWProtocolWebSocket.Options.maximumMessageSize</code></a> limits the size of an incoming WebSocket message.</p>
+
+      <p>The <code>messageType</code> function looks up <a href="https://developer.apple.com/documentation/network/nwprotocolwebsocket/metadata"><code>NWProtocolWebSocket.Metadata</code></a> in the received message context. Its <code>opcode</code> property identifies the message type.</p>
+
+      <pre><code>import Network
+
+func messageType(
+    in context: NWConnection.ContentContext?
+) -> NWProtocolWebSocket.Opcode? {
+    let metadata = context?.protocolMetadata(
+        definition: NWProtocolWebSocket.definition
+    )
+    return (metadata as? NWProtocolWebSocket.Metadata)?.opcode
+}</code></pre>
+
+      <p>If the context or metadata is unavailable, the function returns <code>nil</code> and the message type remains unknown. The <code>isComplete</code> flag refers to the content the networking stack delivers to the handler. That flag alone cannot reveal the boundaries of all the original WebSocket frames.</p>
+
+      <h3>Reading from a Core Foundation stream</h3>
+
+      <p>The <a href="https://developer.apple.com/documentation/corefoundation/cfstreameventtype/hasbytesavailable"><code>hasBytesAvailable</code></a> event on a <a href="https://developer.apple.com/documentation/corefoundation/cfreadstream"><code>CFReadStream</code></a> indicates that the stream is ready to read. A positive return value from <a href="https://developer.apple.com/documentation/corefoundation/cfreadstreamread%28_%3A_%3A_%3A%29"><code>CFReadStreamRead</code></a> gives the number of bytes read. A return value of <code>0</code> indicates the end of the stream. A value of <code>-1</code> indicates an error or an attempt to read from a stream that is not open.</p>
+
+      <p>When <a href="https://developer.apple.com/documentation/corefoundation/cfreadstreamschedulewithrunloop%28_%3A_%3A%3A%29">scheduling a stream on a run loop</a>, the app specifies the mode in which the loop should process events. If the run loop is operating in <a href="https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/Multithreading/RunLoopManagement/RunLoopManagement.html">a different mode</a>, the handler may run later. In the meantime, the buffer can accumulate data from several frames.</p>
+
+      <p><a href="https://www.rfc-editor.org/rfc/rfc9293.html#section-2.2">TCP</a> preserves byte order. The receiver cannot tell where one write by the sender ends and the next begins. A <a href="https://www.rfc-editor.org/rfc/rfc8446.html#section-5.1">TLS record</a> boundary can also fall inside a WebSocket frame. After TLS processing, the library uses the <a href="https://www.rfc-editor.org/rfc/rfc6455.html#section-5.2">frame headers</a> to locate WebSocket frame boundaries.</p>
+
+      <h3>CFStream and the system HTTP proxy in Wi-Fi settings</h3>
+
+      <p><strong>A CFStream-based WebSocket client may ignore the system HTTP proxy configured for the Wi-Fi network.</strong> Whether it uses the proxy depends on how the library establishes the connection.</p>
+
+      <p>By default, <code>URLSession</code> uses the <a href="https://developer.apple.com/documentation/foundation/urlsessionconfiguration/connectionproxydictionary">system proxy settings</a> for HTTP and HTTPS requests. <a href="https://developer.apple.com/library/archive/documentation/Networking/Conceptual/CFNetwork/Concepts/Concepts.html">CFStream</a> provides interfaces for reading and writing bytes. Apple's CFNetwork guide has a separate section on <a href="https://developer.apple.com/library/archive/documentation/Networking/Conceptual/CFNetwork/CFStreamTasks/CFStreamTasks.html">applying proxy settings to a stream</a>. Using <code>CFReadStream</code> and <code>CFWriteStream</code> alone does not guarantee that the client honors the Wi-Fi proxy settings.</p>
+
+      <p>As a result, the same app may route HTTPS requests through the configured proxy and connect directly to the WebSocket server. There is another possibility for <code>wss://</code> connections. If the proxy simply forwards encrypted data through an <a href="https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6">HTTP CONNECT tunnel</a>, it can see the connection but cannot see individual WebSocket messages.</p>
+
+      <h3>Fragmentation and control frames on iOS</h3>
+
+      <p>In this example, the server sends a single text message containing the state version (<code>rev</code>) and its associated value (<code>value</code>).</p>
+
+      <pre><code>{"rev":42,"value":1}</code></pre>
+
+      <p>With no spaces or trailing newline, the object occupies <strong>20 bytes</strong> in UTF-8. The server splits the text into two 10-byte fragments and sends an empty <code>Ping</code> between them. Compression and all other extensions are disabled.</p>
+
+      <pre class="mermaid">
+sequenceDiagram
+    participant S as Server
+    participant W as WebSocket on iOS
+    participant A as Swift code
+    Note over S,W: Payload sizes exclude frame headers
+    S->>W: Text · 10 bytes · FIN = 0
+    S->>W: Ping · 0 bytes · FIN = 1
+    W-->>S: Pong
+    S->>W: Continuation · 10 bytes · FIN = 1
+    W-->>A: One message · version 42
+      </pre>
+
+      <p class="caption">Figure 2. Stream read boundaries and frame boundaries in the same exchange. The byte counts cover only data sent from the server to the client.</p>
+
+      <p>The <code>opcode</code> field identifies the frame type. The first <code>Text</code> frame has <code>FIN = 0</code> and starts a text message. On the subsequent <code>Ping</code>, the <code>FIN = 1</code> flag applies to the control frame itself. It has no effect on text reassembly. The client replies with a <code>Pong</code> and retains the text it has already received. The <code>Continuation</code> frame with <code>FIN = 1</code> completes the message.</p>
+
+      <p><a href="https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5">RFC 6455</a> allows control frames between fragments of a data message. Control frames can carry up to 125 bytes of payload and must never be fragmented.</p>
+
+      <p>Each of the three short frames from the server has a two-byte header. At the WebSocket layer, the incoming stream totals <strong>12 + 2 + 12 = 26 bytes</strong>. The text accounts for 20 bytes and the headers for the remaining 6.</p>
+
+      <ul>
+        <li><strong>Core Foundation.</strong> The first read might return 8 bytes, covering the <code>Text</code> header and 6 bytes of text. The second read would then return the remaining 4 bytes of text, the 2-byte <code>Ping</code>, and all 12 bytes of the final frame.</li>
+        <li><strong>Network.framework.</strong> With <a href="https://developer.apple.com/documentation/network/nwprotocolwebsocket/options/autoreplyping"><code>autoReplyPing</code></a> enabled, the system sends a <code>Pong</code> automatically. The app's handler never receives that <code>Ping</code>.</li>
+        <li><strong>Foundation.</strong> One call to <code>receive()</code> returns a <code>.string</code> containing the complete JSON document. The intervening <code>Ping</code> produces no separate result.</li>
+      </ul>
+
+      <h4>Frame boundaries, UTF-8, and JSON</h4>
+
+      <p>After the client parses the headers and handles the <code>Ping</code>, two 10-byte fragments remain. The first ends just after the comma. In this local Swift example, the <code>String(data:encoding:)</code> initializer checks the encoding and <a href="https://developer.apple.com/documentation/foundation/jsonserialization"><code>JSONSerialization</code></a> parses the document.</p>
+
+      <pre><code>import Foundation
+
+let event = Data(#"{"rev":42,"value":1}"#.utf8)
+let first = Data(event.prefix(10))
+let last = Data(event.dropFirst(10))
+
+func inspect(_ bytes: Data) {
+    let utf8OK = String(data: bytes, encoding: .utf8) != nil
+    let jsonOK = (try? JSONSerialization.jsonObject(with: bytes)) != nil
+    print(bytes.count, utf8OK, jsonOK)
+}
+
+inspect(first)         // 10 true false
+inspect(last)          // 10 true false
+inspect(first + last)  // 20 true true</code></pre>
+
+      <p>Each fragment is valid UTF-8 text, yet each contains only part of the JSON document. Once joined, the fragments pass both checks.</p>
+
+      <p>If the text contains multibyte characters, a frame boundary may fall within one of them. <a href="https://www.rfc-editor.org/rfc/rfc6455.html#section-5.6">RFC 6455 requires the complete text message to be valid UTF-8</a>. A stream-based library that validates each fragment as a separate string may therefore report a spurious encoding error. When Foundation returns <code>.string</code>, the app receives the complete string.</p>
+
+      <h3>Network changes and reconnection</h3>
+
+      <p>When a device switches from Wi-Fi to cellular data, two situations call for different handling. A client may be waiting for a suitable network, or it may have lost an established connection.</p>
+
+      <p>In <code>URLSession</code>, <a href="https://developer.apple.com/documentation/foundation/urlsessionconfiguration/waitsforconnectivity"><code>waitsForConnectivity</code></a> applies while the task is establishing a connection. With this option enabled, the task waits if no suitable network is available. The session notifies its delegate by calling <a href="https://developer.apple.com/documentation/foundation/urlsessiontaskdelegate/urlsession%28_%3Ataskiswaitingforconnectivity%3A%29"><code>urlSession(_:taskIsWaitingForConnectivity:)</code></a>.</p>
+
+      <p>If an established connection drops, <code>waitsForConnectivity</code> will not restore it. Once the old task finishes, the client creates a new <code>URLSessionWebSocketTask</code>. Application code restores the subscriptions and synchronizes the local data version.</p>
+
+      <p><code>NWConnection</code> exposes distinct signals for these situations.</p>
+
+      <table>
+        <tr><th>Signal</th><th>Meaning</th><th>Practical implications</th></tr>
+        <tr><td><a href="https://developer.apple.com/documentation/network/nwconnection/state-swift.enum/waiting%28_%3A%29"><code>.waiting</code></a></td><td>The connection is waiting for a suitable network path</td><td>The <code>NWError</code> describes the reason for the wait. The connection can still transition to <code>.ready</code></td></tr>
+        <tr><td><a href="https://developer.apple.com/documentation/network/nwconnection/pathupdatehandler"><code>pathUpdateHandler</code></a></td><td>Information about the connection's network path has changed</td><td>This event alone does not establish that the WebSocket connection dropped</td></tr>
+        <tr><td><a href="https://developer.apple.com/documentation/network/nwconnection/viabilityupdatehandler"><code>viabilityUpdateHandler</code></a></td><td>The connection's ability to send and receive data has changed</td><td>Connection availability and subscription status require separate checks</td></tr>
+        <tr><td><a href="https://developer.apple.com/documentation/network/nwconnection/state-swift.enum/failed%28_%3A%29"><code>.failed</code></a></td><td>The connection ended with an error</td><td>The client must create a new connection to resume the exchange</td></tr>
+      </table>
+
+      <p>A <a href="https://developer.apple.com/documentation/foundation/urlsessiontask/taskidentifier"><code>taskIdentifier</code></a> is unique only within a single session. If the app recreates its <code>URLSession</code>, identical task numbers in a log can refer to different connections.</p>
+
+      <h3>Returning to the foreground</h3>
+
+      <p>In apps that support scenes, <a href="https://developer.apple.com/documentation/uikit/uiscenedelegate"><code>UISceneDelegate</code></a> methods track the lifecycle of an individual scene. If several windows share a WebSocket connection, closing it on every <code>sceneDidEnterBackground(_:)</code> call can interrupt communication for another window that is still active.</p>
+
+      <p>Moving to the background and <a href="https://developer.apple.com/documentation/uikit/managing-your-app-s-life-cycle">process suspension</a> are separate events. The app can continue executing code for a while in the background. Once <a href="https://developer.apple.com/forums/thread/717396">iOS suspends the process</a>, the app stops handling incoming messages and timer callbacks that periodically send a <code>Ping</code>. The transition to the background alone does not reveal whether the connection survived.</p>
+
+      <p><a href="https://developer.apple.com/documentation/foundation/urlsessionconfiguration/background%28withidentifier%3A%29"><code>URLSessionConfiguration.background(withIdentifier:)</code></a> is designed for file downloads and uploads over HTTP and HTTPS. It does not keep a <code>receive()</code> loop running while the app is suspended.</p>
+
+      <pre class="mermaid">
+flowchart TD
+    A["sceneDidBecomeActive"] --> B{"Is the connection available?"}
+    B -->|Yes| C["Check the data version"]
+    B -->|No| D["Open a new WebSocket connection"]
+    D -->|Success| E["Restore the subscription if needed"]
+    E --> C
+    C --> F{"Is the local version current?"}
+    F -->|Yes| G["Resume receiving updates"]
+    F -->|No| H["Fetch missed events or a snapshot"]
+    H --> G
+      </pre>
+
+      <p class="caption">Figure 3. When a scene becomes active, the client checks the connection and verifies the local data version. This example uses a protocol that supports subscriptions.</p>
+
+      <p>In this example, the client held version 40 with a value of 0 before the app entered the background. When the app resumes, it receives <code>{"rev":42,"value":1}</code>. The client missed version 41.</p>
+
+      <ul>
+        <li><strong>Full snapshot.</strong> The <code>value</code> field already contains the current value. The client stores 1 and advances the version number to 42.</li>
+        <li><strong>Increment.</strong> The client must add 1 to the value at version 41. Without the missing update or a complete snapshot, it cannot determine the result.</li>
+      </ul>
+
+      <p>In the second case, the app can receive new messages successfully and still display stale data. The gap in the sequence of updates explains the discrepancy.</p>
+
+      <h3>Checking the connection and completing the task</h3>
+
+      <p>In <code>URLSession</code>, successful completion of <a href="https://developer.apple.com/documentation/foundation/urlsessionwebsockettask/sendping%28pongreceivehandler%3A%29"><code>sendPing</code></a> confirms that the client received a <code>Pong</code> in reply. This shows that the peer was reachable at the time of the check. Verifying a subscription or the result of the last command requires information from the application protocol.</p>
+
+      <p>Foundation exposes three distinct events when a connection closes. Their order depends on which peer initiated the close and whether the peers were able to exchange control frames.</p>
+
+      <ul>
+        <li><strong>The client initiates the close.</strong> The app calls <a href="https://developer.apple.com/documentation/foundation/urlsessionwebsockettask/cancel%28with%3Areason%3A%29"><code>cancel(with:reason:)</code></a>. The task sends a <code>Close</code> frame with the specified code and an optional reason. A plain <code>cancel()</code> call does not specify these parameters.</li>
+        <li><strong>The server's close frame arrives.</strong> The <a href="https://developer.apple.com/documentation/foundation/urlsessionwebsocketdelegate/urlsession%28_%3Awebsockettask%3Adidclosewith%3Areason%3A%29"><code>didCloseWith</code></a> delegate method reports that a <code>Close</code> frame has arrived from the server. If connectivity is lost, the frame may never arrive.</li>
+        <li><strong>The task finishes.</strong> <a href="https://developer.apple.com/documentation/foundation/urlsessiontaskdelegate/urlsession%28_%3Atask%3Adidcompletewitherror%3A%29"><code>didCompleteWithError</code></a> reports task completion. Its <code>error</code> parameter contains an error or <code>nil</code>.</li>
+      </ul>
+
+      <table>
+        <tr><th>WebSocket code</th><th>Meaning under <a href="https://www.rfc-editor.org/rfc/rfc6455.html#section-7.4.1">RFC 6455</a></th><th>Interpretation</th></tr>
+        <tr><td><code>1000</code></td><td>Normal closure</td><td>The last command may still lack an application-level acknowledgment</td></tr>
+        <tr><td><code>1006</code></td><td>The connection ended before the client received a <code>Close</code> frame</td><td>This code is for local use only. It must never appear in a <code>Close</code> frame on the wire</td></tr>
+        <tr><td><code>1007</code></td><td>The payload is inconsistent with the message type</td><td>One possible cause is invalid UTF-8 in the reassembled text message</td></tr>
+      </table>
+
+      <p>WebSocket close codes and <code>NSError</code> values use different numbering systems. An iOS log should record the close code separately from the <code>NSError.domain</code> and <code>NSError.code</code> pair.</p>
+
+      <h2>Practice</h2>
+
+      <p>The build examined here used a WebSocket client based on CFStream. The device ran iOS 16.7.11. Since the proxy showed no WebSocket messages, the first goal was to verify two-way communication on the device itself. The second was to assess how the message format affected processing.</p>
+
+      <h3>How <code>ws_hook</code> builds the log</h3>
+
+      <p><code>ws_hook</code> keeps a single log for both directions of communication. At the CFStream level, each entry represents a chunk of bytes the client read from or wrote to the stream. A chunk can contain part of a WebSocket frame or span several frames.</p>
+
+      <ol>
+        <li><strong>Identify the direction.</strong> <code>ws_hook</code> labels data sent from the device with <code>WS →</code> and data received from the server with <code>← WS</code>.</li>
+        <li><strong>Display the content.</strong> The tool displays the available content alongside the direction marker. The <code>binary</code> label indicates that the log presents the data in binary form.</li>
+        <li><strong>Append the entry.</strong> The tool adds the entry to the shared log. Incoming and outgoing events appear in the order in which the client observed them.</li>
+      </ol>
+
+      <pre class="mermaid">
+flowchart TD
+    E["Stream read or write"] --> D{"Direction"}
+    D -->|Send| S["WS →"]
+    D -->|Receive| R["← WS"]
+    S --> P["Direction marker and content"]
+    R --> P
+    P --> L["Entry in the shared log"]
+      </pre>
+
+      <p class="caption">Figure 4. How <code>ws_hook</code> builds a log entry. The direction of transfer and the way the log displays the data are independent properties.</p>
+
+      <p>The combination of <code>← WS</code> and <code>binary</code> means the client received data and the tool displayed it in binary form. These labels alone cannot identify the frame type. In WebSocket, the <code>opcode</code> field in the frame header specifies the type.</p>
+
+      <p><strong>Two reads, three frames, one message.</strong> In Figure 2, the first read returns 8 bytes and the second returns 18. Logging each stream read produces two incoming entries. The same 26 bytes contain three frames, including a <code>Ping</code>. At the <code>URLSessionWebSocketTask</code> level, they yield a single text message.</p>
+
+      <p><strong>What the log showed.</strong> The device recorded a <code>101 Switching Protocols</code> response followed by entries in both directions. This confirmed two-way communication even though no WebSocket messages appeared in the proxy log.</p>
+
+      <h3>How <code>ws_replace</code> produces a test variant</h3>
+
+      <p>The comparison uses two variants of an outgoing message for the same action in the app. <code>ws_replace</code> determines how the test variant differs from the original.</p>
+
+      <ol>
+        <li><strong>Original variant A.</strong> This is the message exactly as the iOS client prepared it.</li>
+        <li><strong>Test variant B.</strong> <code>ws_replace</code> substitutes the specified data for the original message content. In the example below, only the order of the JSON fields changes.</li>
+        <li><strong>Local result.</strong> The on-device log shows the contents of variant B. Establishing whether it reached the recipient and how the recipient processed it requires evidence from the other end of the connection.</li>
+      </ol>
+
+      <table>
+        <tr><th>Stage</th><th>Source of evidence</th><th>What it establishes</th></tr>
+        <tr><td>Creation</td><td>A local entry in the client log</td><td>Which variant the client produced</td></tr>
+        <tr><td>Delivery</td><td>The recipient's log entry for the same message</td><td>Which variant arrived</td></tr>
+        <tr><td>Processing</td><td>A result linked to that message</td><td>How the recipient processed that variant</td></tr>
+      </table>
+
+      <h4>Comparing the two variants locally</h4>
+
+      <p>This comparison takes place separately from <code>ws_replace</code>. It uses two existing JSON documents and the <code>Snapshot</code> model from the section on Foundation. The two documents differ only in field order.</p>
+
+      <table>
+        <tr><th>Variant</th><th>Document</th><th>Size in UTF-8</th></tr>
+        <tr><td>A</td><td><code>{"rev":42,"value":1}</code></td><td>20 bytes</td></tr>
+        <tr><td>B</td><td><code>{"value":1,"rev":42}</code></td><td>20 bytes</td></tr>
+      </table>
+
+      <ol>
+        <li><strong>Compare the bytes.</strong> Both documents occupy 20 bytes. They first differ at the third byte, which is <code>r</code> in document A and <code>v</code> in document B.</li>
+        <li><strong>Decode the documents.</strong> <code>JSONDecoder</code> decodes each document using the <code>Snapshot</code> model. If either document fails to decode, the fields cannot be compared.</li>
+        <li><strong>Compare the fields.</strong> If both documents decode successfully, the next step is to compare <code>rev</code> and <code>value</code>. In this example, both objects have <code>rev = 42</code> and <code>value = 1</code>.</li>
+      </ol>
+
+      <pre class="mermaid">
+flowchart TD
+    A["Document A"] --> C["Compare the bytes"]
+    B["Document B"] --> C
+    C --> D["Decode both documents"]
+    D --> Q{"Did both documents decode successfully?"}
+    Q -->|No| E["Decoding error"]
+    Q -->|Yes| F["Compare rev and value"]
+    F --> G["Both fields match in this example"]
+      </pre>
+
+      <p class="caption">Figure 5. A local comparison of variants A and B. Different byte sequences represent the same state in the <code>Snapshot</code> model.</p>
+
+      <p>On iOS, the message type that Foundation returns also matters. The <code>readSnapshots</code> function in the Theory section passes bytes from both <code>.string</code> and <code>.data</code> to <code>JSONDecoder</code>. Given the same JSON, it produces the same field values in both cases. A handler that accepts only <code>.string</code> will reject <code>.data</code> before decoding begins.</p>
+
+      <p>This example illustrates the result for the iOS client's local model. The investigation did not establish how the server responded to the test variant.</p>
+
+      <h3>What the tools can establish</h3>
+
+      <table>
+        <tr><th>Goal</th><th>What the tool shows</th><th>Additional evidence</th></tr>
+        <tr><td>Verify that data flowed after the connection opened</td><td><code>ws_hook</code> shows the direction and order of events</td><td>The open notification and the result of a read through the networking API</td></tr>
+        <tr><td>Identify where updates stopped</td><td>The <code>ws_hook</code> log shows whether data arrived from the server</td><td>Events marking message reassembly, decoding, and model updates</td></tr>
+        <tr><td>Compare two representations of a message</td><td><code>ws_replace</code> distinguishes the original and test variants</td><td>An acknowledgment from the recipient linked to the specific variant</td></tr>
+      </table>
+
+      <h3>Practical limitations</h3>
+
+      <p><strong>Connection path.</strong> In the build under study, the client could have connected directly without using the system HTTP proxy. The on-device log confirmed two-way communication. The available records were insufficient to distinguish a direct connection from a tunnel through the proxy.</p>
+
+      <p><strong>Some entries labeled <code>binary</code> contained readable fragments.</strong> A binary message can contain text, and a chunk of text data can end partway through a UTF-8 character. The readability of a fragment alone cannot establish the format of the entire message or whether another layer of encryption is present.</p>
+
+      <p><strong>Observations at the CFStream level do not translate directly to <code>URLSessionWebSocketTask</code>.</strong> In the build under study, each read returned a chunk of bytes. In Foundation, a log of successful <code>receive()</code> calls would show complete, reassembled messages. Comparing entry counts without accounting for this difference can give the false impression that data was lost.</p>
+
+      <h3>Matching commands, results, and notifications</h3>
+
+      <p>A server can send a notification independently of any client command on the same connection. In this example, the client sends command A. Notification B about version 42 arrives first, followed by the result of command A.</p>
+
+      <pre class="mermaid">
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+    participant J as iOS log
+    C->>S: Command A
+    C-->>J: Sent A
+    S-->>C: Event B · version 42
+    C-->>J: First receive() · notification B
+    S-->>C: Result of A
+    C-->>J: Second receive() · result of A
+    Note over C,J: A links the command to its result
+      </pre>
+
+      <p class="caption">Figure 6. Two consecutive calls to <code>receive()</code> can return an independent notification first and the command result second.</p>
+
+      <p>Interpreting this log requires knowing the scope of each identifier.</p>
+
+      <ul>
+        <li><code>taskIdentifier</code> identifies the <code>URLSession</code> task that received the message within a particular session.</li>
+        <li><code>rev</code> identifies the state version to which the update applies.</li>
+        <li>Under the rules of the application protocol, identifier A links the command to its result.</li>
+      </ul>
+
+      <p>Treating the first incoming message as the response would incorrectly associate notification B with command A. Both events belong to the same <code>URLSession</code> task and occur close together in time, so neither clue would expose the mistake.</p>
+
+      <h2>Conclusions</h2>
+
+      <p>On iOS, an app can observe the same exchange at different levels of detail. Core Foundation signals when bytes are available, Network.framework provides data and message context, and Foundation returns a reassembled message. The API determines where the networking stack's responsibilities end and the app's processing begins.</p>
+
+      <p>When the network changes or the app returns to the foreground, the client needs to check the connection and the freshness of its local data independently. The second check is particularly important for apps that apply updates in sequence. A missed change can affect the result even after a successful reconnection.</p>
+
+      <p><strong>An empty WebSocket log on the proxy does not rule out an active exchange.</strong> In the build under study, <code>ws_hook</code> confirmed that the device sent and received data. For a CFStream-based client, the presence of a proxy in Wi-Fi settings alone does not establish that the connection went through it.</p>
+
+      <p>With <code>ws_replace</code>, the original and test variants of an outgoing message can be compared. Establishing how the server responded requires an application-level result linked to the specific variant. Timing and connection identity alone cannot establish that link.</p>
+
+      <p><a href="posts.html">← back to posts</a></p>
+    </article>
+  </div>
+
+  <script>
+    window.TYPING_LINES = [
+      "vasya@Atari:~$ cat websockets-ios.txt",
+      "Reading file websockets-ios.txt...",
+      "Done."
+    ];
+  </script>
+  <script src="script.js"></script>
+
+  <script src="mermaid.min.js"></script>
+  <script>
+    if (window.mermaid) {
+      mermaid.initialize({
+        startOnLoad: false,
+        theme: 'base',
+        themeVariables: {
+          darkMode: true,
+          background: '#0b0b0b',
+          fontFamily: '"Courier New", monospace',
+          primaryColor: '#0f0f0f',
+          primaryTextColor: '#ccc',
+          primaryBorderColor: '#0f0',
+          lineColor: '#0f0',
+          textColor: '#ccc',
+          actorBkg: '#0f0f0f',
+          actorBorder: '#0f0',
+          actorTextColor: '#ccc',
+          signalColor: '#ccc',
+          signalTextColor: '#ccc',
+          noteBkgColor: '#0f0f0f',
+          noteBorderColor: '#0f0',
+          noteTextColor: '#ccc',
+          clusterBkg: '#0f0f0f',
+          clusterBorder: '#0f0',
+          labelTextColor: '#ccc',
+          loopTextColor: '#ccc'
+        }
+      });
+      mermaid.run();
+    }
+  </script>
+</body>
+</html>
