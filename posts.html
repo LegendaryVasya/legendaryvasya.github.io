@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Posts</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <div class="splash" id="splashScreen">
+    <div class="console-container">
+      <span id="typedLine" class="typed-line"></span><span class="cursor"></span>
+    </div>
+  </div>
+
+  <div class="content" id="mainContent">
+    <nav class="nav">
+      <div class="nav-links">
+        <a href="index.html">home/</a>
+        <a href="projects.html">projects/</a>
+        <a href="posts.html" class="active">posts/</a>
+      </div>
+    </nav>
+
+    <p class="cmd"><span class="ps1">vasya@Atari:~$</span> <span class="cmd-text" data-text="ls posts/"></span><span class="cursor"></span></p>
+
+    <h1>Posts</h1>
+    <p>Notes, write-ups and random thoughts.</p>
+
+    <section>
+      <h2>How WebSockets Work on iOS</h2>
+      <p class="meta">2026-12-21 | tags: ios, websocket, networking</p>
+      <p>The HTTP proxy configured for the device's active Wi-Fi network logged the app's HTTPS requests, yet its WebSocket messages were missing. This gap in the proxy log was one reason for the investigation.</p>
+      <p><a href="websockets-ios.html">read more</a></p>
+    </section>
+
+    <section>
+      <h2>A tunnel within a tunnel. How HTTP CONNECT and TLS hide network traffic</h2>
+      <p class="meta">2026-12-20 | tags: networking, tls, proxy</p>
+      <p>A browser opens a page through an HTTPS proxy. The proxy knows the site's address and decrypts the incoming traffic. So why can't it see which page the browser requested?</p>
+      <p><a href="http-connect-mtls.html">read more</a></p>
+    </section>
+  </div>
+
+  <script>
+    window.TYPING_LINES = [
+      "vasya@Atari:~$ ls posts/",
+      "Listing posts...",
+      "Done."
+    ];
+  </script>
+  <script src="script.js"></script>
+</body>
+</html>
